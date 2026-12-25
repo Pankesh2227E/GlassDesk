@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.user
+
+# Local toolchain overrides (machine-specific paths)
+.cargo/config.toml
+
+# Packaged local binaries (distributed via GitHub Releases)
+/GlassDesk-Setup.exe
+/GlassDesk-Portable.exe
+/*.exe
+
+# Temporary test outputs
+*.log
+*.tmp
