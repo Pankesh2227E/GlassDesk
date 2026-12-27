@@ -3,13 +3,14 @@ use image_webp::{DecodingError, WebPDecoder};
 use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::mem::ManuallyDrop;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
@@ -17,7 +18,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Bitmap,
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1RenderTarget,
 };
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -27,22 +27,33 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISurface, IDXGISwapChain1,
 };
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HGDIOBJ,
+};
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory,
     IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, IMFDXGIDeviceManager,
     MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_CANPLAY,
-    MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
-    MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager, MFSTARTUP_NOSOCKET, MFStartup,
-    MFVideoNormalizedRect,
+    MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_REAL_TIME_MODE,
+    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFSTARTUP_NOSOCKET, MFStartup, MFVideoNormalizedRect,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, HTTRANSPARENT, RegisterClassExW, WM_NCHITTEST, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{BOOL, BSTR, Interface, implement, w};
+use windows::core::{BOOL, BSTR, HSTRING, Interface, PCWSTR, implement, w};
 
+use crate::apps::{
+    load_wic_bitmap, save_bgra_to_jpeg, save_d3d_texture_to_jpeg, trim_working_set,
+};
+use crate::config::frozen_frame_path;
 use crate::desktop;
 use crate::glass::{GlassGpu, aspect_fill_rect, rect, rgba_color};
 
@@ -74,12 +85,20 @@ struct Mp4Player {
     ended: Arc<AtomicBool>,
     errored: Arc<AtomicBool>,
     started_play: bool,
+    rendered_first_frame: bool,
+    seek_on_play: Option<f64>,
     last_frame_at: Option<Instant>,
     avg_frame_ms: f32,
 }
 
 impl Mp4Player {
-    fn new(gpu: &GlassGpu, path: &str, muted: bool, volume: f32) -> Result<Self, String> {
+    fn new(
+        gpu: &GlassGpu,
+        path: &str,
+        muted: bool,
+        volume: f32,
+        seek_pos: Option<f64>,
+    ) -> Result<Self, String> {
         let (engine, dxgi_mgr, notify, can_play, ended, errored) = create_media_engine(gpu)?;
         unsafe {
             let _ = engine.SetLoop(true);
@@ -102,6 +121,8 @@ impl Mp4Player {
             ended,
             errored,
             started_play: false,
+            rendered_first_frame: false,
+            seek_on_play: seek_pos.filter(|&p| p > 0.2),
             last_frame_at: None,
             avg_frame_ms: 16.0,
         })
@@ -126,6 +147,10 @@ impl Mp4Player {
         }
     }
 
+    fn current_time(&self) -> f64 {
+        unsafe { self.engine.GetCurrentTime() }
+    }
+
     fn tick_render(
         &mut self,
         swap_chain: &IDXGISwapChain1,
@@ -137,6 +162,9 @@ impl Mp4Player {
         }
         unsafe {
             if !self.started_play && self.can_play.load(Ordering::Acquire) {
+                if let Some(seek) = self.seek_on_play.take() {
+                    let _ = self.engine.SetCurrentTime(seek);
+                }
                 let _ = self.engine.Play();
                 self.started_play = true;
             }
@@ -171,6 +199,7 @@ impl Mp4Player {
                     .is_ok()
                 {
                     let _ = swap_chain.Present(1, DXGI_PRESENT(0));
+                    self.rendered_first_frame = true;
                     let now = Instant::now();
                     if let Some(prev) = self.last_frame_at {
                         let dt = now.duration_since(prev).as_secs_f32() * 1000.0;
@@ -268,7 +297,6 @@ impl GifPlayer {
         let width = decoder.width().max(1) as u32;
         let height = decoder.height().max(1) as u32;
         let mut canvas_bgra = vec![0u8; (width * height * 4) as usize];
-        // Solid dark backdrop behind transparent GIF pixels
         for px in canvas_bgra.chunks_exact_mut(4) {
             px[0] = 16;
             px[1] = 14;
@@ -323,8 +351,6 @@ impl GifPlayer {
             return Ok(true);
         }
 
-        // Loop back to frame 0 cleanly with zero heap growth
-        let _ = frame_opt;
         self.decoder = Self::make_decoder(&self.path)?;
         for px in self.canvas_bgra.chunks_exact_mut(4) {
             px[0] = 16;
@@ -456,6 +482,7 @@ struct WebpPlayer {
     height: u32,
     has_alpha: bool,
     animated: bool,
+    // When `has_alpha == true`, `decode_buf` is converted in-place so `bgra_buf` stays empty (50% RAM cut).
     decode_buf: Vec<u8>,
     bgra_buf: Vec<u8>,
     bitmap: ID2D1Bitmap1,
@@ -476,7 +503,6 @@ impl WebpPlayer {
             .output_buffer_size()
             .ok_or("WebP image dimensions overflow")?;
         let mut decode_buf = vec![0u8; out_size];
-        let mut bgra_buf = vec![0u8; (width * height * 4) as usize];
 
         let mut duration_ms = 33u64;
         if animated {
@@ -489,10 +515,23 @@ impl WebpPlayer {
                 .read_image(&mut decode_buf)
                 .map_err(|e| format!("webp decode: {e}"))?;
         }
-        pack_rgb_or_rgba_to_bgra(&decode_buf, &mut bgra_buf, has_alpha);
-        let bitmap = create_streaming_bitmap(d2d, width.max(1), height.max(1), &bgra_buf)?;
 
-        // Static WebP: release decode buffers immediately so RAM stays minimal!
+        let mut bgra_buf = if has_alpha {
+            Vec::new()
+        } else {
+            vec![0u8; (width * height * 4) as usize]
+        };
+
+        let bgra_slice: &[u8] = if has_alpha {
+            pack_rgba_to_bgra_inplace(&mut decode_buf);
+            &decode_buf
+        } else {
+            pack_rgb_to_bgra(&decode_buf, &mut bgra_buf);
+            &bgra_buf
+        };
+
+        let bitmap = create_streaming_bitmap(d2d, width.max(1), height.max(1), bgra_slice)?;
+
         let (decoder_opt, decode_vec, bgra_vec) = if animated {
             (Some(decoder), decode_buf, bgra_buf)
         } else {
@@ -537,35 +576,43 @@ impl WebpPlayer {
             }
             Err(e) => return Err(format!("webp frame: {e}")),
         };
-        pack_rgb_or_rgba_to_bgra(&self.decode_buf, &mut self.bgra_buf, self.has_alpha);
+
+        let ptr = if self.has_alpha {
+            pack_rgba_to_bgra_inplace(&mut self.decode_buf);
+            self.decode_buf.as_ptr()
+        } else {
+            pack_rgb_to_bgra(&self.decode_buf, &mut self.bgra_buf);
+            self.bgra_buf.as_ptr()
+        };
         unsafe {
-            let _ = self.bitmap.CopyFromMemory(
-                None,
-                self.bgra_buf.as_ptr() as *const _,
-                self.width * 4,
-            );
+            let _ = self
+                .bitmap
+                .CopyFromMemory(None, ptr as *const _, self.width * 4);
         }
         self.next_due = now + Duration::from_millis((dur as u64).max(16));
         Ok(true)
     }
 }
 
-fn pack_rgb_or_rgba_to_bgra(src: &[u8], dst: &mut [u8], has_alpha: bool) {
-    if has_alpha {
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            let a = s[3] as u16;
-            d[0] = ((s[2] as u16 * a) / 255) as u8;
-            d[1] = ((s[1] as u16 * a) / 255) as u8;
-            d[2] = ((s[0] as u16 * a) / 255) as u8;
-            d[3] = 255;
-        }
-    } else {
-        for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = 255;
-        }
+fn pack_rgba_to_bgra_inplace(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let r = px[0] as u16;
+        let g = px[1] as u16;
+        let b = px[2] as u16;
+        let a = px[3] as u16;
+        px[0] = ((b * a) / 255) as u8;
+        px[1] = ((g * a) / 255) as u8;
+        px[2] = ((r * a) / 255) as u8;
+        px[3] = 255;
+    }
+}
+
+fn pack_rgb_to_bgra(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 255;
     }
 }
 
@@ -601,6 +648,8 @@ enum MediaBackend {
     Mp4(Mp4Player),
     Gif(GifPlayer),
     Webp(WebpPlayer),
+    Static(ID2D1Bitmap1, u32, u32),
+    Frozen(PathBuf),
 }
 
 pub struct WallpaperEngine {
@@ -609,7 +658,7 @@ pub struct WallpaperEngine {
     pub width: u32,
     pub height: u32,
     swap_chain: IDXGISwapChain1,
-    d2d_ctx: ID2D1DeviceContext,
+    d2d_ctx: Option<ID2D1DeviceContext>,
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
     backend: MediaBackend,
@@ -618,8 +667,11 @@ pub struct WallpaperEngine {
     ambient_drawn: bool,
     paused_user: bool,
     paused_auto: bool,
-    muted: bool,
+    muted_user: bool,
+    muted_auto: bool,
     volume: f32,
+    saved_mp4_pos: f64,
+    trim_due: Option<Instant>,
 }
 
 impl WallpaperEngine {
@@ -703,18 +755,13 @@ impl WallpaperEngine {
                 .Commit()
                 .map_err(|e| format!("wallpaper dcomp.Commit: {e}"))?;
 
-            let d2d_ctx = gpu
-                .d2d_device
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-                .map_err(|e| format!("wallpaper CreateDeviceContext: {e}"))?;
-
             let mut engine = Self {
                 hwnd,
                 host_hwnd,
                 width: w,
                 height: h,
                 swap_chain,
-                d2d_ctx,
+                d2d_ctx: None,
                 _target: target,
                 _visual: visual,
                 backend: MediaBackend::Ambient,
@@ -723,8 +770,11 @@ impl WallpaperEngine {
                 ambient_drawn: false,
                 paused_user: paused,
                 paused_auto: false,
-                muted,
+                muted_user: muted,
+                muted_auto: false,
                 volume,
+                saved_mp4_pos: 0.0,
+                trim_due: Some(Instant::now() + Duration::from_secs(2)),
             };
 
             if let Some(p) = initial_path {
@@ -732,15 +782,37 @@ impl WallpaperEngine {
                     engine.last_error = Some(err);
                 }
             }
-            engine.tick();
+            engine.tick(gpu);
             Ok(engine)
         }
     }
 
+    fn ensure_d2d_ctx(&mut self, gpu: &GlassGpu) -> Result<&ID2D1DeviceContext, String> {
+        if self.d2d_ctx.is_none() {
+            let ctx = unsafe {
+                gpu.d2d_device
+                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                    .map_err(|e| format!("wallpaper CreateDeviceContext: {e}"))?
+            };
+            self.d2d_ctx = Some(ctx);
+        }
+        Ok(self.d2d_ctx.as_ref().unwrap())
+    }
+
     pub fn load(&mut self, gpu: &GlassGpu, path: &str) -> Result<(), String> {
-        // Release previous backend first to keep peak RAM low
+        self.saved_mp4_pos = 0.0;
+        self.load_internal(gpu, path, None, false)
+    }
+
+    fn load_internal(
+        &mut self,
+        gpu: &GlassGpu,
+        path: &str,
+        seek_pos: Option<f64>,
+        keep_frozen_frame_until_ready: bool,
+    ) -> Result<(), String> {
         self.backend = MediaBackend::Ambient;
-        self.ambient_drawn = false;
+        self.ambient_drawn = keep_frozen_frame_until_ready;
         self.last_error = None;
 
         if !Path::new(path).exists() {
@@ -755,46 +827,163 @@ impl WallpaperEngine {
             .map(|e| e.to_lowercase())
             .unwrap_or_default();
 
+        let effective_mute = self.muted_user || self.muted_auto;
+
         match ext.as_str() {
             "gif" => {
-                let gif = GifPlayer::open(&self.d2d_ctx, path)?;
+                let d2d = self.ensure_d2d_ctx(gpu)?.clone();
+                let gif = GifPlayer::open(&d2d, path)?;
                 self.backend = MediaBackend::Gif(gif);
                 self.current_path = Some(path.to_string());
-                self.draw_current_d2d_frame();
+                self.draw_current_d2d_frame(gpu);
             }
             "webp" => {
-                let webp = WebpPlayer::open(&self.d2d_ctx, path)?;
+                let d2d = self.ensure_d2d_ctx(gpu)?.clone();
+                let webp = WebpPlayer::open(&d2d, path)?;
+                let is_static = !webp.animated;
                 self.backend = MediaBackend::Webp(webp);
                 self.current_path = Some(path.to_string());
-                self.draw_current_d2d_frame();
+                self.draw_current_d2d_frame(gpu);
+                if is_static {
+                    self.d2d_ctx = None;
+                }
+            }
+            "jpg" | "jpeg" | "png" | "bmp" => {
+                let d2d = self.ensure_d2d_ctx(gpu)?.clone();
+                let (bw, bh, bmp) = load_wic_bitmap(&d2d, path)?;
+                self.backend = MediaBackend::Static(bmp, bw, bh);
+                self.current_path = Some(path.to_string());
+                self.draw_current_d2d_frame(gpu);
+                self.d2d_ctx = None;
             }
             _ => {
-                let mut mp4 = Mp4Player::new(gpu, path, self.muted, self.volume)?;
+                self.d2d_ctx = None;
+                let mut mp4 = Mp4Player::new(gpu, path, effective_mute, self.volume, seek_pos)?;
                 mp4.set_paused(self.paused_user || self.paused_auto);
                 self.backend = MediaBackend::Mp4(mp4);
                 self.current_path = Some(path.to_string());
             }
         }
+        self.trim_due = Some(Instant::now() + Duration::from_secs(2));
         Ok(())
     }
 
     pub fn set_user_paused(&mut self, paused: bool) {
         self.paused_user = paused;
-        self.apply_pause_state();
+        let effective = self.paused_user || self.paused_auto;
+        if let MediaBackend::Mp4(mp4) = &mut self.backend {
+            mp4.set_paused(effective);
+        }
     }
 
-    pub fn set_auto_paused(&mut self, paused: bool) {
-        if self.paused_auto != paused {
-            self.paused_auto = paused;
-            self.apply_pause_state();
+    /// Auto-pauses for fullscreen games / videos by saving the active frame to a JPEG file,
+    /// rendering the static frozen backdrop, and unloading all video/GIF/WebP decoder memory.
+    /// Automatically reloads and resumes playback when fullscreen closes.
+    pub fn set_auto_paused(&mut self, gpu: &GlassGpu, paused: bool) {
+        if self.paused_auto == paused {
+            return;
         }
+        self.paused_auto = paused;
+
+        if paused {
+            self.freeze_active_to_jpeg(gpu);
+        } else if matches!(self.backend, MediaBackend::Frozen(_)) {
+            if let Some(path) = self.current_path.clone() {
+                let pos = Some(self.saved_mp4_pos);
+                let _ = self.load_internal(gpu, &path, pos, true);
+            }
+        } else if !self.paused_user {
+            if let MediaBackend::Mp4(mp4) = &mut self.backend {
+                mp4.set_paused(false);
+            }
+        }
+    }
+
+    fn freeze_active_to_jpeg(&mut self, gpu: &GlassGpu) {
+        let frozen_path = frozen_frame_path();
+        let captured = match &self.backend {
+            MediaBackend::Mp4(mp4) => {
+                let pos = mp4.current_time();
+                if pos > 0.2 {
+                    self.saved_mp4_pos = pos;
+                }
+                let mut ok = false;
+                if mp4.rendered_first_frame {
+                    if let Ok(tex) = unsafe { self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) } {
+                        ok = save_d3d_texture_to_jpeg(gpu, &tex, &frozen_path).is_ok();
+                    }
+                }
+                if !ok {
+                    if let Some(src) = &self.current_path {
+                        ok = save_shell_thumbnail_to_jpeg(src, &frozen_path);
+                    }
+                }
+                ok
+            }
+            MediaBackend::Gif(gif) => {
+                save_bgra_to_jpeg(gif.width, gif.height, &gif.canvas_bgra, &frozen_path).is_ok()
+            }
+            MediaBackend::Webp(_) => unsafe {
+                self.swap_chain
+                    .GetBuffer::<ID3D11Texture2D>(0)
+                    .ok()
+                    .and_then(|tex| save_d3d_texture_to_jpeg(gpu, &tex, &frozen_path).ok())
+                    .is_some()
+            },
+            MediaBackend::Ambient | MediaBackend::Static(..) | MediaBackend::Frozen(_) => {
+                return;
+            }
+        };
+
+        // Unload heavy decoder buffers first, then show the frozen JPEG on the swapchain
+        self.backend = MediaBackend::Ambient;
+        self.d2d_ctx = None;
+
+        if captured {
+            if let Ok(d2d) = self.ensure_d2d_ctx(gpu).map(|c| c.clone()) {
+                if let Ok((fw, fh, bmp)) = load_wic_bitmap(&d2d, &frozen_path.to_string_lossy()) {
+                    draw_bitmap_to_swapchain(&d2d, &self.swap_chain, self.width, self.height, &bmp, fw as f32, fh as f32);
+                }
+            }
+            self.backend = MediaBackend::Frozen(frozen_path);
+            self.d2d_ctx = None;
+        }
+        trim_working_set();
+        self.trim_due = None;
     }
 
     pub fn is_auto_paused(&self) -> bool {
         self.paused_auto
     }
 
-    pub fn ensure_attached(&mut self) -> bool {
+    pub fn is_frozen(&self) -> bool {
+        matches!(self.backend, MediaBackend::Frozen(_))
+    }
+
+    pub fn set_user_audio(&mut self, muted: bool, volume: f32) {
+        self.muted_user = muted;
+        self.volume = volume;
+        self.apply_effective_audio();
+    }
+
+    pub fn set_auto_muted(&mut self, muted: bool) {
+        if self.muted_auto != muted {
+            self.muted_auto = muted;
+            self.apply_effective_audio();
+        }
+    }
+
+    pub fn is_auto_muted(&self) -> bool {
+        self.muted_auto
+    }
+
+    fn apply_effective_audio(&self) {
+        if let MediaBackend::Mp4(mp4) = &self.backend {
+            mp4.set_audio(self.muted_user || self.muted_auto, self.volume);
+        }
+    }
+
+    pub fn ensure_attached(&mut self, gpu: &GlassGpu) -> bool {
         if desktop::is_attached_valid(self.hwnd, self.host_hwnd) {
             return true;
         }
@@ -806,7 +995,9 @@ impl WallpaperEngine {
                 self.width = w;
                 self.height = h;
                 unsafe {
-                    self.d2d_ctx.SetTarget(None);
+                    if let Some(d2d) = &self.d2d_ctx {
+                        d2d.SetTarget(None);
+                    }
                     let _ = self.swap_chain.ResizeBuffers(
                         0,
                         w,
@@ -816,6 +1007,23 @@ impl WallpaperEngine {
                     );
                 }
                 self.ambient_drawn = false;
+                if let MediaBackend::Frozen(path) = &self.backend {
+                    let path_str = path.to_string_lossy().to_string();
+                    if let Ok(d2d) = self.ensure_d2d_ctx(gpu).map(|c| c.clone()) {
+                        if let Ok((fw, fh, bmp)) = load_wic_bitmap(&d2d, &path_str) {
+                            draw_bitmap_to_swapchain(
+                                &d2d,
+                                &self.swap_chain,
+                                self.width,
+                                self.height,
+                                &bmp,
+                                fw as f32,
+                                fh as f32,
+                            );
+                        }
+                    }
+                    self.d2d_ctx = None;
+                }
             }
             return desktop::is_attached_valid(self.hwnd, self.host_hwnd);
         }
@@ -824,10 +1032,10 @@ impl WallpaperEngine {
 
     pub fn next_wait_ms(&self) -> u32 {
         if self.paused_user || self.paused_auto {
-            return 500;
+            return 450;
         }
         match &self.backend {
-            MediaBackend::Ambient => 500,
+            MediaBackend::Ambient | MediaBackend::Static(..) | MediaBackend::Frozen(_) => 500,
             MediaBackend::Mp4(mp4) => (mp4.avg_frame_ms * 0.85).round().clamp(12.0, 32.0) as u32,
             MediaBackend::Gif(gif) => {
                 let now = Instant::now();
@@ -851,6 +1059,15 @@ impl WallpaperEngine {
         }
     }
 
+    pub fn maybe_trim_cold_pages(&mut self) {
+        if let Some(due) = self.trim_due {
+            if Instant::now() >= due {
+                self.trim_due = None;
+                trim_working_set();
+            }
+        }
+    }
+
     /// Verifies Media Foundation + DXGI hardware video pipeline can initialize on this GPU.
     pub fn probe_mp4_pipeline(gpu: &GlassGpu) -> Result<(), String> {
         let (engine, _dxgi_mgr, _notify, _, _, _) = create_media_engine(gpu)?;
@@ -860,39 +1077,27 @@ impl WallpaperEngine {
         Ok(())
     }
 
-    fn apply_pause_state(&mut self) {
-        let effective = self.paused_user || self.paused_auto;
-        if let MediaBackend::Mp4(mp4) = &mut self.backend {
-            mp4.set_paused(effective);
-        }
-    }
-
-    pub fn set_audio(&mut self, muted: bool, volume: f32) {
-        self.muted = muted;
-        self.volume = volume;
-        if let MediaBackend::Mp4(mp4) = &self.backend {
-            mp4.set_audio(muted, volume);
-        }
-    }
-
     pub fn format_label(&self) -> &'static str {
         match self.backend {
             MediaBackend::Ambient => "Ambient Gradient",
             MediaBackend::Mp4(_) => "MP4 (GPU Video)",
             MediaBackend::Gif(_) => "GIF (Streaming)",
             MediaBackend::Webp(_) => "WebP (Streaming)",
+            MediaBackend::Static(..) => "Static Image",
+            MediaBackend::Frozen(_) => "Frozen (JPEG)",
         }
     }
 
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self, gpu: &GlassGpu) {
         let paused = self.paused_user || self.paused_auto;
         match &mut self.backend {
             MediaBackend::Ambient => {
                 if !self.ambient_drawn {
-                    self.draw_ambient_gradient();
+                    self.draw_ambient_gradient(gpu);
                     self.ambient_drawn = true;
                 }
             }
+            MediaBackend::Static(..) | MediaBackend::Frozen(_) => {}
             MediaBackend::Mp4(mp4) => {
                 if paused {
                     return;
@@ -909,7 +1114,7 @@ impl WallpaperEngine {
                 }
                 if Instant::now() >= gif.next_due {
                     match gif.advance_frame() {
-                        Ok(true) => self.draw_current_d2d_frame(),
+                        Ok(true) => self.draw_current_d2d_frame(gpu),
                         Ok(false) => {}
                         Err(err) => {
                             self.last_error = Some(err);
@@ -924,7 +1129,7 @@ impl WallpaperEngine {
                     return;
                 }
                 match webp.tick() {
-                    Ok(true) => self.draw_current_d2d_frame(),
+                    Ok(true) => self.draw_current_d2d_frame(gpu),
                     Ok(false) => {}
                     Err(err) => {
                         self.last_error = Some(err);
@@ -936,46 +1141,42 @@ impl WallpaperEngine {
         }
     }
 
-    fn draw_current_d2d_frame(&self) {
+    fn draw_current_d2d_frame(&mut self, gpu: &GlassGpu) {
+        if self.ensure_d2d_ctx(gpu).is_err() {
+            return;
+        }
+        let Some(d2d) = &self.d2d_ctx else {
+            return;
+        };
         let (bmp, bw, bh) = match &self.backend {
             MediaBackend::Gif(g) => (&g.bitmap, g.width as f32, g.height as f32),
             MediaBackend::Webp(w) => (&w.bitmap, w.width as f32, w.height as f32),
+            MediaBackend::Static(b, w, h) => (b, *w as f32, *h as f32),
             _ => return,
         };
-        if bind_swapchain_target(&self.d2d_ctx, &self.swap_chain).is_err() {
-            return;
-        }
-        unsafe {
-            let dst = aspect_fill_rect(bw, bh, self.width as f32, self.height as f32);
-            self.d2d_ctx.BeginDraw();
-            self.d2d_ctx.Clear(Some(&D2D1_COLOR_F {
-                r: 0.04,
-                g: 0.05,
-                b: 0.08,
-                a: 1.0,
-            }));
-            if let Ok(base) = bmp.cast::<ID2D1Bitmap>() {
-                self.d2d_ctx.DrawBitmap(
-                    &base,
-                    Some(&dst),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
-            }
-            let _ = self.d2d_ctx.EndDraw(None, None);
-            self.d2d_ctx.SetTarget(None);
-            let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
-        }
+        draw_bitmap_to_swapchain(
+            d2d,
+            &self.swap_chain,
+            self.width,
+            self.height,
+            bmp,
+            bw,
+            bh,
+        );
     }
 
-    fn draw_ambient_gradient(&self) {
-        if bind_swapchain_target(&self.d2d_ctx, &self.swap_chain).is_err() {
+    fn draw_ambient_gradient(&mut self, gpu: &GlassGpu) {
+        if self.ensure_d2d_ctx(gpu).is_err() {
+            return;
+        }
+        let Some(d2d) = &self.d2d_ctx else {
+            return;
+        };
+        if bind_swapchain_target(d2d, &self.swap_chain).is_err() {
             return;
         }
         unsafe {
-            self.d2d_ctx.BeginDraw();
+            d2d.BeginDraw();
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
@@ -991,7 +1192,7 @@ impl WallpaperEngine {
                 },
             ];
             let full: D2D_RECT_F = rect(0.0, 0.0, self.width as f32, self.height as f32);
-            if let Ok(rt) = self.d2d_ctx.cast::<ID2D1RenderTarget>() {
+            if let Ok(rt) = d2d.cast::<ID2D1RenderTarget>() {
                 if let Ok(col) =
                     rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
                 {
@@ -1003,16 +1204,114 @@ impl WallpaperEngine {
                         },
                     };
                     if let Ok(brush) = rt.CreateLinearGradientBrush(&props, None, &col) {
-                        self.d2d_ctx.FillRectangle(&full, &brush);
+                        d2d.FillRectangle(&full, &brush);
                     }
                 }
             } else {
-                self.d2d_ctx.Clear(Some(&rgba_color(15, 20, 32, 1.0)));
+                d2d.Clear(Some(&rgba_color(15, 20, 32, 1.0)));
             }
-            let _ = self.d2d_ctx.EndDraw(None, None);
-            self.d2d_ctx.SetTarget(None);
+            let _ = d2d.EndDraw(None, None);
+            d2d.SetTarget(None);
             let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
         }
+    }
+}
+
+fn draw_bitmap_to_swapchain(
+    d2d_ctx: &ID2D1DeviceContext,
+    swap_chain: &IDXGISwapChain1,
+    dst_w: u32,
+    dst_h: u32,
+    bmp: &ID2D1Bitmap1,
+    bw: f32,
+    bh: f32,
+) {
+    if bind_swapchain_target(d2d_ctx, swap_chain).is_err() {
+        return;
+    }
+    unsafe {
+        let dst = aspect_fill_rect(bw, bh, dst_w as f32, dst_h as f32);
+        d2d_ctx.BeginDraw();
+        d2d_ctx.Clear(Some(&D2D1_COLOR_F {
+            r: 0.04,
+            g: 0.05,
+            b: 0.08,
+            a: 1.0,
+        }));
+        if let Ok(base) = bmp.cast::<ID2D1Bitmap>() {
+            d2d_ctx.DrawBitmap(
+                &base,
+                Some(&dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+        }
+        let _ = d2d_ctx.EndDraw(None, None);
+        d2d_ctx.SetTarget(None);
+        let _ = swap_chain.Present(1, DXGI_PRESENT(0));
+    }
+}
+
+fn save_shell_thumbnail_to_jpeg(src_path: &str, dst: &Path) -> bool {
+    unsafe {
+        let wide = HSTRING::from(src_path);
+        let Ok(factory) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
+            PCWSTR(wide.as_ptr()),
+            None,
+        ) else {
+            return false;
+        };
+        let Ok(hbm) = factory.GetImage(
+            windows::Win32::Foundation::SIZE { cx: 1280, cy: 720 },
+            SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+        ) else {
+            return false;
+        };
+        let mut bmp = BITMAP::default();
+        let ok = if GetObjectW(
+            HGDIOBJ(hbm.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bmp as *mut _ as *mut _),
+        ) != 0
+        {
+            let w = bmp.bmWidth.max(1) as u32;
+            let h = bmp.bmHeight.abs().max(1) as u32;
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            let hdc = CreateCompatibleDC(None);
+            let got = GetDIBits(
+                hdc,
+                hbm,
+                0,
+                h,
+                Some(bgra.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            ) != 0;
+            let _ = DeleteDC(hdc);
+            if got {
+                save_bgra_to_jpeg(w, h, &bgra, dst).is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        ok
     }
 }
 
@@ -1073,7 +1372,7 @@ fn create_media_engine(
             CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("CoCreateInstance MediaEngineClassFactory: {e}"))?;
         let engine = factory
-            .CreateInstance(0, &attrs)
+            .CreateInstance(MF_MEDIA_ENGINE_REAL_TIME_MODE.0 as u32, &attrs)
             .map_err(|e| format!("CreateInstance IMFMediaEngine: {e}"))?;
 
         Ok((engine, dxgi_mgr, notify, can_play, ended, errored))
@@ -1169,8 +1468,17 @@ mod tests {
         let mut buf = vec![0u8; dec.output_buffer_size().expect("buf size")];
         dec.read_image(&mut buf).expect("read webp");
         let mut bgra = vec![0u8; 2 * 2 * 4];
-        pack_rgb_or_rgba_to_bgra(&buf, &mut bgra, dec.has_alpha());
+        pack_rgb_to_bgra(&buf, &mut bgra);
         assert_eq!(bgra.len(), 16);
         assert_eq!(bgra[3], 255);
+    }
+
+    #[test]
+    fn pack_rgba_inplace_premultiplies_cleanly() {
+        let mut px = [200u8, 100u8, 50u8, 128u8];
+        pack_rgba_to_bgra_inplace(&mut px);
+        assert_eq!(px[3], 255);
+        assert!(px[0] <= 26);
+        assert!(px[2] >= 99 && px[2] <= 101);
     }
 }

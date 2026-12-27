@@ -18,6 +18,7 @@ pub struct Config {
     pub wallpaper_paused: bool,
     pub wallpaper_muted: bool,
     pub wallpaper_volume: f32,
+    pub auto_mute_other_audio: bool,
     pub auto_pause_fullscreen: bool,
     pub auto_pause_battery: bool,
     pub start_with_windows: bool,
@@ -29,13 +30,18 @@ impl Default for Config {
             wallpaper_path: None,
             recent_wallpapers: Vec::new(),
             wallpaper_paused: false,
-            wallpaper_muted: true,
+            wallpaper_muted: false,
             wallpaper_volume: 0.35,
+            auto_mute_other_audio: true,
             auto_pause_fullscreen: true,
             auto_pause_battery: true,
             start_with_windows: true,
         }
     }
+}
+
+pub fn frozen_frame_path() -> PathBuf {
+    config_dir().join("frozen_wallpaper.jpg")
 }
 
 pub fn config_dir() -> PathBuf {

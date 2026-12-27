@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 mod apps;
+mod audio_watch;
 mod config;
 mod desktop;
 mod glass;
@@ -20,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -42,9 +43,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::apps::{force_foreground, get_process_ram_mb, pick_wallpaper_file, trim_working_set};
-use crate::config::{Config, apply_autostart};
+use crate::audio_watch::AudioMonitor;
+use crate::config::{Config, apply_autostart, frozen_frame_path};
 use crate::desktop::{
-    is_attached_valid, is_fullscreen_app_active, query_power_state, restore_stock_taskbar,
+    is_attached_valid, is_game_or_media_fullscreen, query_power_state, restore_stock_taskbar,
 };
 use crate::glass::GlassGpu;
 use crate::studio::{StudioAction, StudioSnapshot, StudioWindow, drain_actions, push_action};
@@ -149,6 +151,7 @@ struct AppState {
     wallpaper: WallpaperEngine,
     tray: TrayHost,
     studio: Option<StudioWindow>,
+    audio_monitor: AudioMonitor,
     running: bool,
 }
 
@@ -206,9 +209,15 @@ fn show_tray_menu(hwnd: HWND, cfg: &Config) {
         );
         let _ = AppendMenuW(
             menu,
+            MF_STRING | if cfg.auto_mute_other_audio { MF_CHECKED } else { MF_UNCHECKED },
+            7,
+            w!("Auto-Pause Audio for Other Apps"),
+        );
+        let _ = AppendMenuW(
+            menu,
             MF_STRING | if cfg.auto_pause_fullscreen { MF_CHECKED } else { MF_UNCHECKED },
             5,
-            w!("Pause in Fullscreen Apps"),
+            w!("Freeze in Fullscreen Games"),
         );
         let _ = AppendMenuW(
             menu,
@@ -241,6 +250,7 @@ fn show_tray_menu(hwnd: HWND, cfg: &Config) {
             4 => push_action(StudioAction::ToggleMute),
             5 => push_action(StudioAction::ToggleAutoPauseFullscreen),
             6 => push_action(StudioAction::ToggleAutostart),
+            7 => push_action(StudioAction::ToggleAutoMuteOtherAudio),
             99 => push_action(StudioAction::ExitApp),
             _ => {}
         }
@@ -264,7 +274,10 @@ fn build_studio_snapshot(app: &AppState) -> StudioSnapshot {
         resolution: format!("{}×{}", app.wallpaper.width, app.wallpaper.height),
         paused: app.cfg.wallpaper_paused,
         auto_paused: app.wallpaper.is_auto_paused(),
+        frozen: app.wallpaper.is_frozen(),
         muted: app.cfg.wallpaper_muted,
+        auto_muted: app.wallpaper.is_auto_muted(),
+        auto_mute_other_audio: app.cfg.auto_mute_other_audio,
         auto_pause_fullscreen: app.cfg.auto_pause_fullscreen,
         auto_pause_battery: app.cfg.auto_pause_battery,
         start_with_windows: app.cfg.start_with_windows,
@@ -342,7 +355,15 @@ fn handle_actions(app: &mut AppState) {
             StudioAction::ToggleMute => {
                 app.cfg.wallpaper_muted = !app.cfg.wallpaper_muted;
                 app.wallpaper
-                    .set_audio(app.cfg.wallpaper_muted, app.cfg.wallpaper_volume);
+                    .set_user_audio(app.cfg.wallpaper_muted, app.cfg.wallpaper_volume);
+                let _ = app.cfg.save();
+                sync_studio(app);
+            }
+            StudioAction::ToggleAutoMuteOtherAudio => {
+                app.cfg.auto_mute_other_audio = !app.cfg.auto_mute_other_audio;
+                if !app.cfg.auto_mute_other_audio {
+                    app.wallpaper.set_auto_muted(false);
+                }
                 let _ = app.cfg.save();
                 sync_studio(app);
             }
@@ -634,19 +655,23 @@ fn main() {
         wallpaper,
         tray,
         studio: None,
+        audio_monitor: AudioMonitor::new(),
         running: true,
     });
 
     if smoke_test {
+        let self_pid = unsafe { GetCurrentProcessId() };
         let startup_ms = start_instant.elapsed().as_millis();
-        app.wallpaper.tick();
+        app.wallpaper.tick(&app.gpu);
         let attached_z_ok = is_attached_valid(app.wallpaper.hwnd, app.wallpaper.host_hwnd);
         let idle_ram_mb = get_process_ram_mb();
+
+        let _audio_probe = app.audio_monitor.poll(self_pid);
 
         let tmp = std::env::temp_dir();
         let gif_path = tmp.join("glassdesk_smoke.gif");
         let webp_path = tmp.join("glassdesk_smoke.webp");
-        let gif_ok = {
+        let (gif_ok, freeze_ok, resume_ok, frozen_mb) = {
             let mut bytes = Vec::new();
             let palette = [16, 32, 64, 180, 210, 240];
             if let Ok(mut enc) = gif::Encoder::new(&mut bytes, 2, 2, &palette) {
@@ -662,9 +687,15 @@ fn main() {
                 .wallpaper
                 .load(&app.gpu, &gif_path.to_string_lossy())
                 .is_ok();
+            app.wallpaper.set_auto_paused(&app.gpu, true);
+            let f_ok = app.wallpaper.is_frozen() && frozen_frame_path().exists();
+            let f_mb = get_process_ram_mb();
+            app.wallpaper.set_auto_paused(&app.gpu, false);
+            let r_ok = !app.wallpaper.is_frozen() && app.wallpaper.last_error.is_none();
             let _ = std::fs::remove_file(&gif_path);
-            ok
+            (ok, f_ok, r_ok, f_mb)
         };
+
         let webp_ok = {
             let mut out = Vec::new();
             let rgb = [40u8, 120, 220, 60, 180, 240, 20, 40, 80, 240, 240, 255];
@@ -691,14 +722,17 @@ fn main() {
         trim_working_set();
         let trimmed_idle_mb = get_process_ram_mb();
         println!(
-            "SMOKE_TEST_OK startup_ms={} ui_open_ok={} attached_z_ok={} gif_ok={} webp_ok={} mf_gpu_ok={} idle_mb={:.2} open_mb={:.2} trimmed_idle_mb={:.2}",
+            "SMOKE_TEST_OK startup_ms={} ui_open_ok={} attached_z_ok={} gif_ok={} freeze_ok={} resume_ok={} webp_ok={} mf_gpu_ok={} idle_mb={:.2} frozen_mb={:.2} open_mb={:.2} trimmed_idle_mb={:.2}",
             startup_ms,
             ui_open_ok,
             attached_z_ok,
             gif_ok,
+            freeze_ok,
+            resume_ok,
             webp_ok,
             mf_gpu_ok,
             idle_ram_mb,
+            frozen_mb,
             open_ram_mb,
             trimmed_idle_mb
         );
@@ -721,8 +755,12 @@ fn main() {
     let raw_ptr: *mut AppState = &mut *app;
     APP_PTR.with(|cell| *cell.borrow_mut() = raw_ptr);
 
+    let self_pid = unsafe { GetCurrentProcessId() };
     let mut attached = is_attached_valid(app.wallpaper.hwnd, app.wallpaper.host_hwnd);
     let mut last_poll = Instant::now();
+    let mut last_audio_poll = Instant::now();
+    let mut last_ram_trim = Instant::now();
+    let mut active_audio_pids: Vec<u32> = Vec::new();
     let mut msg = MSG::default();
 
     while app.running {
@@ -750,26 +788,60 @@ fn main() {
         }
 
         handle_actions(&mut app);
-        app.wallpaper.tick();
+        app.wallpaper.tick(&app.gpu);
+        app.wallpaper.maybe_trim_cold_pages();
+
+        let prev_auto_muted = app.wallpaper.is_auto_muted();
+        let prev_frozen = app.wallpaper.is_frozen();
+
+        if last_audio_poll.elapsed() >= Duration::from_millis(380) {
+            last_audio_poll = Instant::now();
+            if app.cfg.auto_mute_other_audio || app.cfg.auto_pause_fullscreen {
+                let res = app.audio_monitor.poll(self_pid);
+                active_audio_pids = res.active_pids;
+                app.wallpaper
+                    .set_auto_muted(app.cfg.auto_mute_other_audio && res.other_app_playing);
+            } else {
+                active_audio_pids.clear();
+                app.wallpaper.set_auto_muted(false);
+            }
+        }
 
         if !attached && start_instant.elapsed() < Duration::from_secs(12) {
             if last_poll.elapsed() >= Duration::from_millis(45) {
                 last_poll = Instant::now();
-                attached = app.wallpaper.ensure_attached();
+                attached = app.wallpaper.ensure_attached(&app.gpu);
             }
-        } else if last_poll.elapsed() >= Duration::from_millis(650) {
+        } else if last_poll.elapsed() >= Duration::from_millis(550) {
             last_poll = Instant::now();
-            attached = app.wallpaper.ensure_attached();
+            attached = app.wallpaper.ensure_attached(&app.gpu);
 
             let studio_hwnd = app.studio.as_ref().map(|s| s.hwnd).unwrap_or_default();
             let own = [app.wallpaper.hwnd, app.tray.hwnd, studio_hwnd];
             let pwr = query_power_state();
-            let auto_fs = app.cfg.auto_pause_fullscreen && is_fullscreen_app_active(&own);
+            let auto_fs = app.cfg.auto_pause_fullscreen
+                && is_game_or_media_fullscreen(&own, &active_audio_pids);
             let auto_bat = app.cfg.auto_pause_battery && pwr.battery_saver;
-            app.wallpaper.set_auto_paused(auto_fs || auto_bat);
+            app.wallpaper.set_auto_paused(&app.gpu, auto_fs || auto_bat);
+        }
+
+        if prev_auto_muted != app.wallpaper.is_auto_muted()
+            || prev_frozen != app.wallpaper.is_frozen()
+        {
+            sync_studio(&mut app);
+        }
+
+        if last_ram_trim.elapsed() >= Duration::from_secs(15) {
+            last_ram_trim = Instant::now();
+            if app.studio.is_none() && get_process_ram_mb() > 58.0 {
+                trim_working_set();
+            }
         }
 
         let mut wait_ms = app.wallpaper.next_wait_ms();
+        if app.cfg.auto_mute_other_audio && !app.cfg.wallpaper_muted {
+            wait_ms = wait_ms.min(350);
+        }
         if !attached && start_instant.elapsed() < Duration::from_secs(12) {
             wait_ms = wait_ms.min(45);
         }

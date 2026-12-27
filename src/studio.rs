@@ -24,7 +24,7 @@ use crate::glass::{
 };
 
 const STUDIO_W: f32 = 540.0;
-const STUDIO_H: f32 = 596.0;
+const STUDIO_H: f32 = 642.0;
 
 #[derive(Debug, Clone)]
 pub enum StudioAction {
@@ -34,6 +34,7 @@ pub enum StudioAction {
     LoadWallpaperPath(String),
     TogglePause,
     ToggleMute,
+    ToggleAutoMuteOtherAudio,
     ToggleAutoPauseFullscreen,
     ToggleAutoPauseBattery,
     ToggleAutostart,
@@ -61,7 +62,10 @@ pub struct StudioSnapshot {
     pub resolution: String,
     pub paused: bool,
     pub auto_paused: bool,
+    pub frozen: bool,
     pub muted: bool,
+    pub auto_muted: bool,
+    pub auto_mute_other_audio: bool,
     pub auto_pause_fullscreen: bool,
     pub auto_pause_battery: bool,
     pub start_with_windows: bool,
@@ -82,6 +86,7 @@ struct StudioHits {
     mute_btn: D2D_RECT_F,
     tiles: Vec<(D2D_RECT_F, TileTarget)>,
     startup_btn: D2D_RECT_F,
+    auto_mute_btn: D2D_RECT_F,
     auto_fs_btn: D2D_RECT_F,
     auto_bat_btn: D2D_RECT_F,
     done_btn: D2D_RECT_F,
@@ -217,7 +222,7 @@ impl StudioWindow {
         for p in paths {
             let key = p.to_lowercase();
             if !self.thumbs.contains_key(&key) && Path::new(&p).exists() {
-                let bmp = extract_wallpaper_thumbnail(&self.surface.d2d_ctx, &p, 480, 270);
+                let bmp = extract_wallpaper_thumbnail(&self.surface.d2d_ctx, &p, 360, 204);
                 self.thumbs.insert(key, bmp);
             }
         }
@@ -368,8 +373,12 @@ impl StudioWindow {
         // Format badge pill on preview corner
         let badge_text = if self.snapshot.paused {
             "Paused".to_string()
+        } else if self.snapshot.frozen {
+            "Frozen JPEG".to_string()
         } else if self.snapshot.auto_paused {
             "Auto-paused".to_string()
+        } else if self.snapshot.auto_muted && !self.snapshot.muted {
+            "Audio paused".to_string()
         } else {
             short_format_badge(&self.snapshot.wallpaper_format)
         };
@@ -416,8 +425,12 @@ impl StudioWindow {
             truncate_middle(err, 28)
         } else if self.snapshot.paused {
             format!("Paused • {}", self.snapshot.resolution)
+        } else if self.snapshot.frozen {
+            "Paused for game / fullscreen".to_string()
         } else if self.snapshot.auto_paused {
             "Paused while fullscreen".to_string()
+        } else if self.snapshot.auto_muted && !self.snapshot.muted {
+            "Playing • audio paused".to_string()
         } else {
             format!("Playing • {}", self.snapshot.resolution)
         };
@@ -468,12 +481,19 @@ impl StudioWindow {
         hits.pause_btn = pause_r;
 
         let mute_r = rect(rx1 + half_btn + 8.0, 180.0, rx2, 212.0);
+        let mute_label = if self.snapshot.muted {
+            "Muted"
+        } else if self.snapshot.auto_muted {
+            "Auto-muted"
+        } else {
+            "Sound on"
+        };
         draw_pill_button(
             ctx,
             f,
             mute_r,
-            if self.snapshot.muted { "Muted" } else { "Sound" },
-            !self.snapshot.muted,
+            mute_label,
+            !self.snapshot.muted && !self.snapshot.auto_muted,
             self.hov(mute_r),
         );
         hits.mute_btn = mute_r;
@@ -592,7 +612,7 @@ impl StudioWindow {
         }
 
         // Settings group card
-        let settings_card = rect(20.0, 398.0, lw - 20.0, 536.0);
+        let settings_card = rect(20.0, 398.0, lw - 20.0, 582.0);
         draw_glass_card(
             ctx,
             settings_card,
@@ -606,6 +626,7 @@ impl StudioWindow {
         let r1 = rect(20.0, 398.0, lw - 20.0, 398.0 + row_h);
         let r2 = rect(20.0, r1.bottom, lw - 20.0, r1.bottom + row_h);
         let r3 = rect(20.0, r2.bottom, lw - 20.0, r2.bottom + row_h);
+        let r4 = rect(20.0, r3.bottom, lw - 20.0, r3.bottom + row_h);
 
         draw_setting_row(
             ctx,
@@ -621,9 +642,9 @@ impl StudioWindow {
             ctx,
             f,
             r2,
-            "Pause in fullscreen apps",
-            "Free up GPU power during games and movies",
-            self.snapshot.auto_pause_fullscreen,
+            "Auto-pause audio for other apps",
+            "Mute wallpaper when Chrome, YouTube, or games play sound",
+            self.snapshot.auto_mute_other_audio,
             self.hov(r2),
             true,
         );
@@ -631,15 +652,26 @@ impl StudioWindow {
             ctx,
             f,
             r3,
+            "Freeze wallpaper in fullscreen games",
+            "Show static JPEG & free RAM until you exit the game",
+            self.snapshot.auto_pause_fullscreen,
+            self.hov(r3),
+            true,
+        );
+        draw_setting_row(
+            ctx,
+            f,
+            r4,
             "Pause on Battery Saver",
             "Save laptop battery automatically",
             self.snapshot.auto_pause_battery,
-            self.hov(r3),
+            self.hov(r4),
             false,
         );
         hits.startup_btn = r1;
-        hits.auto_fs_btn = r2;
-        hits.auto_bat_btn = r3;
+        hits.auto_mute_btn = r2;
+        hits.auto_fs_btn = r3;
+        hits.auto_bat_btn = r4;
 
         // Footer
         let exit_r = rect(20.0, lh - 48.0, 146.0, lh - 14.0);
@@ -752,6 +784,8 @@ impl StudioWindow {
                     push_action(StudioAction::ToggleMute);
                 } else if pt_in_rect(x, y, self.hits.startup_btn) {
                     push_action(StudioAction::ToggleAutostart);
+                } else if pt_in_rect(x, y, self.hits.auto_mute_btn) {
+                    push_action(StudioAction::ToggleAutoMuteOtherAudio);
                 } else if pt_in_rect(x, y, self.hits.auto_fs_btn) {
                     push_action(StudioAction::ToggleAutoPauseFullscreen);
                 } else if pt_in_rect(x, y, self.hits.auto_bat_btn) {

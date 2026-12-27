@@ -1,17 +1,25 @@
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::UI::Shell::{
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GWL_STYLE, GetClassNameW, GetClientRect,
     GetForegroundWindow, GetParent, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
-    IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN, SMTO_NORMAL, SW_SHOWNA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetParent,
-    SetWindowLongW, SetWindowPos, ShowWindow, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP, WS_VISIBLE,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
+    SMTO_NORMAL, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SetParent, SetWindowLongW, SetWindowPos, ShowWindow, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, w};
+
+use crate::audio_watch::process_basename;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PowerState {
@@ -204,9 +212,17 @@ pub fn restore_stock_taskbar() {
     }
 }
 
-/// Returns true when a real foreground application (game, video, browser F11) covers its monitor.
-pub fn is_fullscreen_app_active(own_hwnds: &[HWND]) -> bool {
+/// Returns true when a fullscreen game (Direct3D/Vulkan/borderless) or fullscreen video
+/// player (e.g. YouTube in F11/fullscreen) covers its monitor, while ignoring normal maximized
+/// productivity windows such as Notepad or idle browser windows.
+pub fn is_game_or_media_fullscreen(own_hwnds: &[HWND], active_audio_pids: &[u32]) -> bool {
     unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                return true;
+            }
+        }
+
         let fg = GetForegroundWindow();
         if fg.is_invalid() || own_hwnds.contains(&fg) {
             return false;
@@ -222,6 +238,8 @@ pub fn is_fullscreen_app_active(own_hwnds: &[HWND]) -> bool {
                 | "Shell_TrayWnd"
                 | "Shell_SecondaryTrayWnd"
                 | "Windows.UI.Core.CoreWindow"
+                | "SearchHost"
+                | "StartMenuExperienceHost"
         ) {
             return false;
         }
@@ -238,8 +256,16 @@ pub fn is_fullscreen_app_active(own_hwnds: &[HWND]) -> bool {
             return false;
         }
 
-        let mut win_rect = RECT::default();
-        if GetWindowRect(fg, &mut win_rect).is_err() {
+        let mut frame = RECT::default();
+        if DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+            && GetWindowRect(fg, &mut frame).is_err()
+        {
             return false;
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
@@ -251,9 +277,54 @@ pub fn is_fullscreen_app_active(own_hwnds: &[HWND]) -> bool {
             return false;
         }
         let m = mi.rcMonitor;
-        win_rect.left <= m.left
-            && win_rect.top <= m.top
-            && win_rect.right >= m.right
-            && win_rect.bottom >= m.bottom
+        let w = mi.rcWork;
+        let covers_monitor = frame.left <= m.left + 1
+            && frame.top <= m.top + 1
+            && frame.right >= m.right - 1
+            && frame.bottom >= m.bottom - 1;
+        if !covers_monitor {
+            return false;
+        }
+
+        let mut fg_pid = 0u32;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        let fg_exe = process_basename(fg_pid).unwrap_or_default();
+
+        let is_plain_desktop_utility = matches!(
+            fg_exe.as_str(),
+            "notepad.exe"
+                | "explorer.exe"
+                | "code.exe"
+                | "devenv.exe"
+                | "windowsterminal.exe"
+                | "cmd.exe"
+                | "powershell.exe"
+                | "pwsh.exe"
+                | "taskmgr.exe"
+                | "wordpad.exe"
+        );
+        if is_plain_desktop_utility {
+            return false;
+        }
+
+        let fg_has_audio = active_audio_pids.contains(&fg_pid)
+            || (!fg_exe.is_empty()
+                && active_audio_pids
+                    .iter()
+                    .any(|&apid| process_basename(apid).as_deref() == Some(fg_exe.as_str())));
+
+        let taskbar_visible_on_mon =
+            w.left > m.left || w.top > m.top || w.right < m.right || w.bottom < m.bottom;
+
+        if taskbar_visible_on_mon {
+            // Covering the taskbar too -> game or fullscreen browser/media player
+            return true;
+        }
+
+        // Auto-hide taskbar (`rcWork == rcMonitor`): only treat borderless or audio-playing
+        // fullscreen windows as games/videos, not ordinary maximized desktop apps.
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let has_thick_frame = (style & WS_THICKFRAME.0) != 0;
+        !has_thick_frame || fg_has_audio
     }
 }
